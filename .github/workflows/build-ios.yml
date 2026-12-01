@@ -1,0 +1,61 @@
+name: Build iOS app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the model files were uploaded
+        run: |
+          for f in assets/GolfEventCNN_mlpackage.zip assets/MoveNetThunder_mlpackage.zip assets/test_clip.mp4 assets/test_clip_expected.json; do
+            test -f "$f" || { echo "MISSING $f"; exit 1; }
+          done
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned; Sideloadly signs it later)
+        run: |
+          xcodebuild -project GolfSwing.xcodeproj -scheme GolfSwing \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Compile Core ML models and add assets to the app
+        run: |
+          APP=build/Build/Products/Release-iphoneos/GolfSwing.app
+          mkdir -p tmp/compiled
+          for M in GolfEventCNN MoveNetThunder; do
+            mkdir -p "tmp/$M.mlpackage"
+            unzip -q "assets/${M}_mlpackage.zip" -d "tmp/$M.mlpackage"
+            xcrun coremlcompiler compile "tmp/$M.mlpackage" tmp/compiled
+            cp -R "tmp/compiled/$M.mlmodelc" "$APP/"
+          done
+          cp assets/test_clip.mp4 assets/test_clip_expected.json "$APP/"
+          ls -la "$APP"
+
+      - name: Package .ipa
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/GolfSwing.app Payload/
+          zip -qr GolfSwing.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GolfSwing-ipa
+          path: GolfSwing.ipa
