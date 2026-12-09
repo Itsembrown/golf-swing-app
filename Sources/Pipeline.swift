@@ -20,6 +20,13 @@ struct Expected: Decodable {
     let event_frames_pred: [Int]
 }
 
+// One validation clip: its id, label length, and the 8 true event frames.
+struct ManifestEntry: Decodable {
+    let id: Int
+    let clip_len: Int
+    let events: [Int]
+}
+
 func nowMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
 
 func mean(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) }
@@ -105,8 +112,11 @@ final class Pipeline {
         return try MLModel(contentsOf: url, configuration: cfg)
     }
 
-    // Decode the video and resize every frame to 256x256 RGB (uint8).
-    static func decodeFrames(url: URL, size: Int = 256) throws -> [[UInt8]] {
+    // Decode the video. Every frame is always decoded (video codecs need that), but the expensive
+    // resize-to-256x256 and RGB conversion is done either for every frame (lazy = false, the original
+    // behaviour) or only for the frames that will actually be used (lazy = true, the optimization).
+    // Returns the converted frames and the TOTAL number of frames in the clip.
+    static func decodeFrames(url: URL, skip: Int, lazy: Bool, size: Int = 256) throws -> (frames: [[UInt8]], total: Int) {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else { throw BenchError.noVideo }
         let reader = try AVAssetReader(asset: asset)
@@ -118,7 +128,10 @@ final class Pipeline {
         let ci = CIContext()
         let cs = CGColorSpaceCreateDeviceRGB()
         var frames: [[UInt8]] = []
+        var index = -1
         while let sb = out.copyNextSampleBuffer() {
+            index += 1
+            if lazy && skip > 1 && index % skip != 0 { continue }
             guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
             let img = CIImage(cvPixelBuffer: pb)
             guard let cg = ci.createCGImage(img, from: img.extent) else { continue }
@@ -139,7 +152,7 @@ final class Pipeline {
             }
             frames.append(rgb)
         }
-        return frames
+        return (frames, index + 1)
     }
 
     // MoveNet: one frame -> 51 numbers (17 joints x [y, x, score])
@@ -216,12 +229,15 @@ final class Pipeline {
     }
 
     // Whole clip: decode -> pose on every `skip`-th frame -> CNN windows -> event frames
-    func processClip(url: URL, skip: Int) throws -> ClipResult {
+    func processClip(url: URL, skip: Int, lazy: Bool) throws -> ClipResult {
         var r = ClipResult()
         let t0 = nowMs()
-        let frames = try Pipeline.decodeFrames(url: url)
+        let decoded = try Pipeline.decodeFrames(url: url, skip: skip, lazy: lazy)
         r.decodeMs = nowMs() - t0
-        r.videoFrames = frames.count
+        r.videoFrames = decoded.total
+        let frames = decoded.frames
+        // In lazy mode only every skip-th frame was converted already; otherwise pick every skip-th here.
+        let step = lazy ? 1 : skip
 
         var kps: [[Float]] = []
         var i = 0
@@ -229,8 +245,9 @@ final class Pipeline {
             let a = nowMs()
             kps.append(try poseKeypoints(frames[i]))
             r.poseMs.append(nowMs() - a)
-            i += skip
+            i += step
         }
+        if kps.isEmpty { throw BenchError.noVideo }
         r.rawKps = kps
 
         var feats = normalize(kps)
@@ -292,22 +309,22 @@ final class Benchmark {
         log("Battery \(Int(UIDevice.current.batteryLevel * 100))%, thermal \(thermalString()), low-power mode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
     }
 
-    func run(unitIndex: Int, skip: Int, runs: Int) {
+    func run(unitIndex: Int, skip: Int, runs: Int, lazy: Bool) {
         let (name, cu) = Benchmark.units[unitIndex]
-        log("--- \(name), skip=\(skip), runs=\(runs)")
+        log("--- \(name), skip=\(skip), convert-only-needed-frames=\(lazy), runs=\(runs)")
         do {
             let tl = nowMs()
             let p = try Pipeline(units: cu)
             let loadMs = nowMs() - tl
             let tw = nowMs()
-            let warm = try p.processClip(url: clipURL, skip: skip)
+            let warm = try p.processClip(url: clipURL, skip: skip, lazy: lazy)
             let warmMs = nowMs() - tw
             log(String(format: "model load %.0f ms; first run %.0f ms (includes Core ML specialization, not counted below)", loadMs, warmMs))
             if skip == 1 { log(keypointAgreement(warm.rawKps)) }
             var res: [ClipResult] = []
             var peakFoot = 0.0
             for _ in 0..<runs {
-                res.append(try p.processClip(url: clipURL, skip: skip))
+                res.append(try p.processClip(url: clipURL, skip: skip, lazy: lazy))
                 peakFoot = max(peakFoot, footprintMB())
             }
             summarize(res, peakFoot: peakFoot)
@@ -358,19 +375,86 @@ final class Benchmark {
         return String(format: "MoveNet vs Python keypoints (first 5 frames): mean abs diff %.4f, max %.4f (coordinates are 0-1)", sum / cnt, maxD)
     }
 
-    // Repeats the clip for a fixed time; records battery, thermal state and throttling.
-    func sustained(unitIndex: Int, skip: Int, seconds: Double) {
+    // On-device accuracy: runs every bundled validation clip and scores the 8 events with the
+    // GolfDB tolerance (address-to-impact frames / 30, rounded, minimum 1).
+    func accuracyRun(unitIndex: Int, skip: Int, lazy: Bool) {
         let (name, cu) = Benchmark.units[unitIndex]
-        log("--- SUSTAINED \(Int(seconds)) s, \(name), skip=\(skip)")
+        log("--- ACCURACY over bundled validation clips, \(name), skip=\(skip), convert-only-needed-frames=\(lazy)")
+        guard let mURL = Bundle.main.url(forResource: "val_manifest", withExtension: "json"),
+              let data = try? Data(contentsOf: mURL),
+              let manifest = try? JSONDecoder().decode([ManifestEntry].self, from: data) else {
+            log("ERROR: val_manifest.json missing or unreadable")
+            return
+        }
         do {
             let p = try Pipeline(units: cu)
-            _ = try p.processClip(url: clipURL, skip: skip)   // warm-up
+            _ = try p.processClip(url: clipURL, skip: skip, lazy: lazy)   // warm-up, not scored
+            var hits = [Int](repeating: 0, count: 8)
+            var absErr = [Double](repeating: 0, count: 8)
+            var used = 0
+            var times: [Double] = []
+            var frameSum = 0
+            for m in manifest {
+                guard let url = Bundle.main.url(forResource: "val_\(m.id)", withExtension: "mp4") else {
+                    log("missing clip val_\(m.id).mp4")
+                    continue
+                }
+                let r: ClipResult
+                do {
+                    r = try p.processClip(url: url, skip: skip, lazy: lazy)
+                } catch {
+                    log("clip \(m.id) failed: \(error)")
+                    continue
+                }
+                let ev = m.events
+                let tol = max(1, Int((Double(ev[5] - ev[0]) / 30.0).rounded(.toNearestOrEven)))
+                for e in 0..<8 {
+                    let d = abs(r.preds[e] - ev[e])
+                    if d <= tol { hits[e] += 1 }
+                    absErr[e] += Double(d)
+                }
+                used += 1
+                times.append(r.totalMs)
+                frameSum += r.videoFrames
+            }
+            guard used > 0 else {
+                log("no clips processed")
+                return
+            }
+            let n = Double(used)
+            let per = hits.map { Double($0) / n }
+            let overall = per.reduce(0, +) / 8
+            let mid = per[1...6].reduce(0, +) / 6
+            let errPer = absErr.map { $0 / n }
+            let errAll = errPer.reduce(0, +) / 8
+            let perStr = per.map { String(format: "%.3f", $0) }.joined(separator: ", ")
+            let errStr = errPer.map { String(format: "%.1f", $0) }.joined(separator: ", ")
+            let errAllStr = String(format: "%.2f", errAll)
+            log("clips evaluated: \(used)")
+            log("per-event PCE (dataset event order): [\(perStr)]")
+            log(String(format: "overall PCE: %.3f; excluding address and finish: %.3f", overall, mid))
+            log("mean abs frame error per event: [\(errStr)]; overall \(errAllStr) frames")
+            let totalSec = times.reduce(0, +) / 1000
+            log(String(format: "per-clip end-to-end: mean %.0f ms, p95 %.0f ms; %.1f video frames/s overall", mean(times), percentile(times, 0.95), Double(frameSum) / totalSec))
+            log("thermal: \(thermalString()), battery: \(Int(UIDevice.current.batteryLevel * 100))%")
+        } catch {
+            log("ERROR: \(error)")
+        }
+    }
+
+    // Repeats the clip for a fixed time; records battery, thermal state and throttling.
+    func sustained(unitIndex: Int, skip: Int, seconds: Double, lazy: Bool) {
+        let (name, cu) = Benchmark.units[unitIndex]
+        log("--- SUSTAINED \(Int(seconds)) s, \(name), skip=\(skip), convert-only-needed-frames=\(lazy)")
+        do {
+            let p = try Pipeline(units: cu)
+            _ = try p.processClip(url: clipURL, skip: skip, lazy: lazy)   // warm-up
             let b0 = UIDevice.current.batteryLevel
             let th0 = thermalString()
             var totals: [Double] = []
             let start = nowMs()
             while nowMs() - start < seconds * 1000 {
-                totals.append(try p.processClip(url: clipURL, skip: skip).totalMs)
+                totals.append(try p.processClip(url: clipURL, skip: skip, lazy: lazy).totalMs)
             }
             let b1 = UIDevice.current.batteryLevel
             let k = min(10, totals.count)
@@ -378,7 +462,7 @@ final class Benchmark {
             let lastMean = mean(Array(totals.suffix(k)))
             log("clips processed: \(totals.count)")
             log(String(format: "per-clip time: first %d clips %.0f ms, last %d clips %.0f ms (higher later = throttling)", k, firstMean, k, lastMean))
-            log("battery: \(Int(b0 * 100))% -> \(Int(b1 * 100))% (1% steps, coarse)")
+            log("battery: \(Int(b0 * 100))% -> \(Int(b1 * 100))% (iOS reports about 5% steps here; too coarse to compare configurations)")
             log("thermal: \(th0) -> \(thermalString())")
         } catch {
             log("ERROR: \(error)")

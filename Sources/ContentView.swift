@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var unitsIdx = 3
     @State private var skip = 1
     @State private var runs = 10
+    @State private var lazy = true
 
     var body: some View {
         VStack(spacing: 8) {
@@ -47,21 +48,35 @@ struct ContentView: View {
                 Text("every 2nd frame").tag(2)
             }
             .pickerStyle(.segmented)
+            Toggle("Convert only needed frames (optimized)", isOn: $lazy)
+                .font(.footnote)
             Stepper("Runs: \(runs)", value: $runs, in: 1...50)
-            HStack {
-                Button("Run selected") {
-                    let u = unitsIdx, s = skip, r = runs
-                    vm.start { $0.run(unitIndex: u, skip: s, runs: r) }
-                }
-                Button("Run all 8") {
-                    let r = runs
-                    vm.start { b in
-                        for u in 0..<4 { for s in [1, 2] { b.run(unitIndex: u, skip: s, runs: r) } }
+            VStack(spacing: 6) {
+                HStack {
+                    Button("Run selected") {
+                        let u = unitsIdx, s = skip, r = runs, l = lazy
+                        vm.start { $0.run(unitIndex: u, skip: s, runs: r, lazy: l) }
+                    }
+                    Button("Run all 12") {
+                        let r = runs
+                        vm.start { b in
+                            for u in 0..<4 {
+                                b.run(unitIndex: u, skip: 1, runs: r, lazy: true)
+                                b.run(unitIndex: u, skip: 2, runs: r, lazy: false)
+                                b.run(unitIndex: u, skip: 2, runs: r, lazy: true)
+                            }
+                        }
                     }
                 }
-                Button("Sustained 5 min") {
-                    let u = unitsIdx, s = skip
-                    vm.start { $0.sustained(unitIndex: u, skip: s, seconds: 300) }
+                HStack {
+                    Button("Accuracy (val clips)") {
+                        let u = unitsIdx, s = skip, l = lazy
+                        vm.start { $0.accuracyRun(unitIndex: u, skip: s, lazy: l) }
+                    }
+                    Button("Sustained 5 min") {
+                        let u = unitsIdx, s = skip, l = lazy
+                        vm.start { $0.sustained(unitIndex: u, skip: s, seconds: 300, lazy: l) }
+                    }
                 }
             }
             .buttonStyle(.bordered)
