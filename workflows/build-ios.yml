@@ -1,9 +1,9 @@
 name: Build iOS app
 
+# Manual trigger only, so uploading files to GitHub does not start a build by itself
+# (macOS runner minutes are used up much faster than Linux minutes).
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 jobs:
   build:
@@ -11,9 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check that the model files were uploaded
+      - name: Check that the model and data files were uploaded
         run: |
-          for f in assets/GolfEventCNN_mlpackage.zip assets/MoveNetThunder_mlpackage.zip assets/test_clip.mp4 assets/test_clip_expected.json; do
+          for f in assets/GolfEventCNN_mlpackage.zip assets/MoveNetThunder_mlpackage.zip assets/test_clip.mp4 assets/test_clip_expected.json assets/val_clips.zip assets/val_manifest.json; do
             test -f "$f" || { echo "MISSING $f"; exit 1; }
           done
 
@@ -47,6 +47,11 @@ jobs:
             cp -R "tmp/compiled/$M.mlmodelc" "$APP/"
           done
           cp assets/test_clip.mp4 assets/test_clip_expected.json "$APP/"
+          mkdir -p tmp/clips
+          unzip -q assets/val_clips.zip -d tmp/clips
+          find tmp/clips -name '*.mp4' -exec cp {} "$APP/" \;
+          cp assets/val_manifest.json "$APP/"
+          echo "bundled validation clips: $(ls "$APP"/val_*.mp4 | wc -l)"
           ls -la "$APP"
 
       - name: Package .ipa
