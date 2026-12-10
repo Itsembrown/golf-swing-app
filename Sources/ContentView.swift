@@ -27,6 +27,17 @@ final class BenchViewModel: ObservableObject {
 }
 
 struct ContentView: View {
+    var body: some View {
+        TabView {
+            DemoView()
+                .tabItem { Label("Demo", systemImage: "play.rectangle") }
+            BenchmarkView()
+                .tabItem { Label("Benchmark", systemImage: "speedometer") }
+        }
+    }
+}
+
+struct BenchmarkView: View {
     @StateObject private var vm = BenchViewModel()
     @State private var unitsIdx = 3
     @State private var skip = 1

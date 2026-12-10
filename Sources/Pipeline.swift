@@ -279,6 +279,74 @@ final class Pipeline {
         r.totalMs = nowMs() - t0
         return r
     }
+
+    // MARK: Demo helpers
+
+    // Turns a 256x256 RGB byte array into an image for display.
+    static func image(fromRGB rgb: [UInt8], size: Int) -> UIImage? {
+        guard let provider = CGDataProvider(data: Data(rgb) as CFData) else { return nil }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)
+        guard let cg = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 24,
+                               bytesPerRow: size * 3, space: cs, bitmapInfo: info, provider: provider,
+                               decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    // Same event decoding as processClip, starting from raw keypoints. Returns frames in ORIGINAL frame numbers.
+    func eventFrames(from kps: [[Float]], skip: Int) throws -> [Int] {
+        var feats = normalize(kps)
+        let L = feats.count
+        while feats.count < 64 { feats.append(feats[feats.count - 1]) }
+        let n = feats.count
+        var probs = [[Float]](repeating: [Float](repeating: 0, count: 9), count: n)
+        var cnt = [Float](repeating: 0, count: n)
+        var starts = Array(stride(from: 0, through: n - 64, by: 16))
+        if starts.last! != n - 64 { starts.append(n - 64) }
+        for s in starts {
+            let out = try cnnProbs(Array(feats[s..<(s + 64)]))
+            for t in 0..<64 {
+                for c in 0..<9 { probs[s + t][c] += out[t][c] }
+                cnt[s + t] += 1
+            }
+        }
+        var preds: [Int] = []
+        for e in 0..<8 {
+            var best = 0
+            var bv = -Float.infinity
+            for t in 0..<L {
+                let v = probs[t][e] / cnt[t]
+                if v > bv { bv = v; best = t }
+            }
+            preds.append(best * skip)
+        }
+        return preds
+    }
+
+    // Demo: decode, run MoveNet on every skip-th frame, find the events, then build images for display.
+    // The timing is taken before the images are built, so it matches the pipeline cost only.
+    func processForDemo(url: URL, skip: Int) throws -> DemoResult {
+        var d = DemoResult()
+        d.skip = skip
+        let t0 = nowMs()
+        let decoded = try Pipeline.decodeFrames(url: url, skip: skip, lazy: true)
+        d.totalFrames = decoded.total
+        var poseTimes: [Double] = []
+        for rgb in decoded.frames {
+            let a = nowMs()
+            d.keypoints.append(try poseKeypoints(rgb))
+            poseTimes.append(nowMs() - a)
+        }
+        if d.keypoints.isEmpty { throw BenchError.noVideo }
+        d.preds = try eventFrames(from: d.keypoints, skip: skip)
+        d.totalMs = nowMs() - t0
+        d.poseMsMean = mean(poseTimes)
+        for rgb in decoded.frames {
+            if let img = Pipeline.image(fromRGB: rgb, size: 256) { d.frames.append(img) }
+        }
+        if d.frames.count != d.keypoints.count { throw BenchError.noVideo }
+        return d
+    }
 }
 
 // MARK: - Benchmark driver
